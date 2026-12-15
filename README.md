@@ -14,7 +14,7 @@ Python bot that scans the iGraal catalog and sends Discord notifications:
 ## Quick start
 
 ```bash
-git clone https://github.com/cpu-overclocker/igraal-watcher.git
+git clone https://github.com/ezbg/igraal-watcher.git
 cd igraal-watcher
 python igraal-watcher.py
 ```
@@ -45,15 +45,38 @@ Leave empty to disable pings.
 python igraal-watcher.py
 ```
 
-### Test mode
+### Command-line options
 
-To quickly validate on ~50 retailers (about 15 seconds), open `igraal-watcher.py` and set:
-
-```python
-TEST_MODE = True
+```bash
+python igraal-watcher.py --test          # quick scan of 50 retailers (~15 s)
+python igraal-watcher.py --dry-run       # print results, post nothing to Discord
+python igraal-watcher.py --threshold 80  # alert from 80% instead of 100%
+python igraal-watcher.py --workers 2 --delay 0.3   # "moderate" profile
+python igraal-watcher.py --loop 6        # stay running, one scan every 6 hours
 ```
 
-Run the script. If everything looks good, set it back to `False` for the full scan.
+Run `python igraal-watcher.py --help` for the full list.
+
+### Running without config.json (cron, NAS, Docker)
+
+The webhook can come from environment variables instead of `config.json`:
+
+```bash
+export IGRAAL_WEBHOOK="https://discord.com/api/webhooks/..."
+export IGRAAL_PING_ID="123456789012345678"   # optional
+export IGRAAL_PING_TYPE="role"               # "role" or "user"
+python igraal-watcher.py
+```
+
+Example crontab line (every day at 9:05):
+
+```cron
+5 9 * * * cd /path/to/igraal-watcher && IGRAAL_WEBHOOK=... python3 igraal-watcher.py >> watcher.log 2>&1
+```
+
+### Repeat alerts
+
+`seen.json` remembers which 100% offers were already announced. When an offer falls back under the threshold it is removed from that file, so it gets announced again the next time it hits 100%.
 
 ## Configuration
 
@@ -65,7 +88,7 @@ In `igraal-watcher.py`:
 | `MIN_DELAY_BETWEEN_REQUESTS` | Min delay between requests | 0.4 / 0.3 / 0.15 |
 | `THRESHOLD` | Alert threshold (%) | `100` |
 | `TOP_SIZE` | Number of items in Top lists | `10` |
-| `TEST_MODE` | Quick validation on 50 retailers | `False` |
+| `TEST_MODE` | Quick validation on 50 retailers (same as `--test`) | `False` |
 
 ### Performance profiles
 

@@ -8,9 +8,14 @@ Setup:
   1. Run: python igraal-watcher.py
   2. On first launch, paste your Discord webhook when prompted
   3. That's it! The webhook is saved in config.json (gitignored)
+
+Headless / cron / NAS: set IGRAAL_WEBHOOK (and optionally IGRAAL_PING_ID,
+IGRAAL_PING_TYPE) instead of using config.json. Run with --help for options.
 """
 
+import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -102,8 +107,16 @@ query ActiveCashbackWithMaxCommission($criteria: CashbackRetailerPoolIdInput) {
 # CONFIG MANAGEMENT
 # ============================================================
 
-def load_or_create_config():
-    """Load config.json, or create it interactively on first run."""
+def load_or_create_config(interactive=True):
+    """Load config from env vars or config.json, or create it interactively."""
+    env_hook = os.environ.get("IGRAAL_WEBHOOK", "").strip()
+    if env_hook:
+        return {
+            "discord_webhook": env_hook,
+            "ping_id": os.environ.get("IGRAAL_PING_ID", ""),
+            "ping_type": os.environ.get("IGRAAL_PING_TYPE", "role"),
+        }
+
     if CONFIG_FILE.exists():
         try:
             cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -111,6 +124,11 @@ def load_or_create_config():
                 return cfg
         except (json.JSONDecodeError, IOError):
             print("config.json is corrupted, recreating...")
+
+    if not interactive or not sys.stdin.isatty():
+        print("ERROR: no webhook configured. Set IGRAAL_WEBHOOK or run once "
+              "interactively to create config.json.")
+        sys.exit(1)
 
     print("=" * 60)
     print("  First-time setup")
@@ -148,10 +166,11 @@ def load_or_create_config():
     return cfg
 
 
-CONFIG = load_or_create_config()
-DISCORD_WEBHOOK = CONFIG["discord_webhook"]
-PING_ID = CONFIG.get("ping_id", "").strip()
-PING_TYPE = CONFIG.get("ping_type", "role").strip()
+# Filled in by main() so that importing this module has no side effects.
+DISCORD_WEBHOOK = ""
+PING_ID = ""
+PING_TYPE = "role"
+DRY_RUN = False
 
 
 # ============================================================
@@ -246,6 +265,10 @@ def gql_request(query, variables):
                 time.sleep(wait)
                 last_err = "HTTP 429"
                 continue
+            if 500 <= e.code < 600:
+                time.sleep(BACKOFF_BASE ** attempt)
+                last_err = f"HTTP {e.code}"
+                continue
             return None, f"HTTP {e.code}"
         except Exception as e:
             time.sleep(BACKOFF_BASE ** attempt)
@@ -256,6 +279,9 @@ def gql_request(query, variables):
 
 
 def discord_post(payload):
+    if DRY_RUN:
+        print("  [dry-run] Discord payload not sent.")
+        return True
     try:
         status, _ = http_post_json(webhook_url(), payload)
         return status in (200, 204)
@@ -270,11 +296,16 @@ def discord_post(payload):
 
 def load_seen():
     if SEEN_FILE.exists():
-        return json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        try:
+            return json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            print("  seen.json is corrupted, starting fresh.")
     return {}
 
 
 def save_seen(seen):
+    if DRY_RUN:
+        return
     SEEN_FILE.write_text(
         json.dumps(seen, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -412,7 +443,12 @@ def build_top_field(items, is_percent=True):
         medal = ["🥇", "🥈", "🥉"][i - 1] if i <= 3 else f"`{i:>2}.`"
         val_str = f"{m['value']:g}%" if is_percent else f"{m['value']:g} EUR"
         lines.append(f"{medal} **{m['name']}** — `{val_str}`")
-    return "\n".join(lines) if lines else "_None_"
+    return truncate_field("\n".join(lines)) if lines else "_None_"
+
+
+def truncate_field(text, limit=1024):
+    """Discord rejects embed field values longer than 1024 characters."""
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def send_summary(retailer_count, cashback_count, duration, top_pct, top_fix, hits_100):
@@ -432,7 +468,7 @@ def send_summary(retailer_count, cashback_count, duration, top_pct, top_fix, hit
         lines = [f"💯 **{m['name']}** — `{m['value']:g}%`" for m in hits_100]
         fields.append({
             "name": f"🎉 {len(hits_100)} offer(s) at {THRESHOLD}%+!",
-            "value": "\n".join(lines[:10]),
+            "value": truncate_field("\n".join(lines[:10])),
             "inline": False,
         })
 
@@ -465,11 +501,12 @@ def send_summary(retailer_count, cashback_count, duration, top_pct, top_fix, hit
 
 
 def notify_100(m):
+    url = m["url"] or m.get("merchantUrl") or BASE_URL
     embed = {
-        "title": f"💯 {int(m['value'])}% CASHBACK  ·  {m['name']}",
-        "url": m["url"],
+        "title": f"💯 {m['value']:g}% CASHBACK  ·  {m['name']}",
+        "url": url,
         "color": 0x00C853,
-        "description": "🚨 **100% offer detected!**",
+        "description": f"🚨 **{THRESHOLD}%+ offer detected!**",
     }
     return discord_post({
         "content": get_ping(),
@@ -477,7 +514,7 @@ def notify_100(m):
         "components": [{
             "type": 1,
             "components": [
-                {"type": 2, "style": 5, "label": "View offer", "url": m["url"]},
+                {"type": 2, "style": 5, "label": "View offer", "url": url},
             ],
         }],
     })
@@ -487,7 +524,7 @@ def notify_100(m):
 # MAIN
 # ============================================================
 
-def main():
+def run_once():
     print("=" * 60)
     print("  iGraal Cashback Watcher")
     print("=" * 60)
@@ -547,8 +584,17 @@ def main():
         top_pct, top_fix, hits_100,
     )
 
+    seen = load_seen()
+    # Forget offers that dropped below the threshold, so that they are
+    # announced again the next time they reach it.
+    current_ids = {m["idPool"] for m in hits_100}
+    expired = [k for k in seen if k not in current_ids]
+    for k in expired:
+        del seen[k]
+    if expired:
+        save_seen(seen)
+
     if hits_100:
-        seen = load_seen()
         new_hits = [m for m in hits_100 if m["idPool"] not in seen]
         if new_hits:
             print(f"\n{len(new_hits)} NEW 100% offer(s)!")
@@ -567,5 +613,59 @@ def main():
     print("\nDone.")
 
 
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="iGraal cashback watcher")
+    p.add_argument("--test", action="store_true",
+                   help=f"quick scan of {TEST_LIMIT} retailers")
+    p.add_argument("--threshold", type=float, default=THRESHOLD,
+                   help="alert threshold in %% (default: %(default)s)")
+    p.add_argument("--workers", type=int, default=MAX_WORKERS,
+                   help="parallel requests (default: %(default)s)")
+    p.add_argument("--delay", type=float, default=MIN_DELAY_BETWEEN_REQUESTS,
+                   help="min delay between requests in s (default: %(default)s)")
+    p.add_argument("--top", type=int, default=TOP_SIZE,
+                   help="size of the Top lists (default: %(default)s)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="scan and print results without posting to Discord")
+    p.add_argument("--loop", type=float, metavar="HOURS",
+                   help="run forever, one scan every HOURS hours")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    global DISCORD_WEBHOOK, PING_ID, PING_TYPE, DRY_RUN
+    global TEST_MODE, THRESHOLD, MAX_WORKERS, MIN_DELAY_BETWEEN_REQUESTS, TOP_SIZE
+
+    args = parse_args(argv)
+    TEST_MODE = TEST_MODE or args.test
+    THRESHOLD = args.threshold
+    MAX_WORKERS = max(1, args.workers)
+    MIN_DELAY_BETWEEN_REQUESTS = max(0.0, args.delay)
+    TOP_SIZE = max(1, args.top)
+    DRY_RUN = args.dry_run
+
+    if not DRY_RUN:
+        cfg = load_or_create_config()
+        DISCORD_WEBHOOK = cfg["discord_webhook"]
+        PING_ID = str(cfg.get("ping_id", "")).strip()
+        PING_TYPE = str(cfg.get("ping_type", "role")).strip()
+
+    if not args.loop:
+        run_once()
+        return
+
+    interval = max(0.1, args.loop) * 3600
+    while True:
+        try:
+            run_once()
+        except Exception as e:  # keep the loop alive on transient errors
+            print(f"\nScan failed: {e}")
+        print(f"Next scan in {format_duration(interval)}.")
+        time.sleep(interval)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nStopped.")

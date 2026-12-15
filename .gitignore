@@ -1,0 +1,6 @@
+config.json
+seen.json
+*.log
+__pycache__/
+.venv/
+venv/
