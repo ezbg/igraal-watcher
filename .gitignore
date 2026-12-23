@@ -1,0 +1,9 @@
+# Local settings and state: config.json holds the Discord webhook URL.
+config.json
+seen.json
+*.tmp
+
+__pycache__/
+*.pyc
+.venv/
+*.log
