@@ -52,6 +52,10 @@ python igraal-watcher.py
 | `--test` | Scan only 50 retailers (about 15 seconds) |
 | `--dry-run` | Print the results, send nothing to Discord, no webhook needed |
 | `--setup` | Ask for the Discord settings again, then exit |
+| `--threshold 80` | Alert from 80% instead of 100% |
+| `--top 5` | Size of the Top lists, 1 to 25 |
+| `--workers 2 --delay 0.3` | Slow the scan down (here the Moderate profile). Limits: 4 workers at most, 0.15 s at least |
+| `--loop 6` | Stay running, one scan every 6 hours (1 to 168). Stop with Ctrl+C |
 
 To check that everything works before the first full scan:
 
@@ -61,9 +65,26 @@ python igraal-watcher.py --test --dry-run
 
 A new 100% offer is announced and pinged once. It is announced again only if it ends and comes back. If Discord refuses the message, the next run retries.
 
+### Running without config.json (cron, NAS, Docker)
+
+The settings can come from environment variables. When `IGRAAL_WEBHOOK` is set, `config.json` is ignored:
+
+```bash
+export IGRAAL_WEBHOOK="https://discord.com/api/webhooks/..."
+export IGRAAL_PING_ID="123456789012345678"   # optional
+export IGRAAL_PING_TYPE="role"               # "role" (default) or "user"
+python3 igraal-watcher.py
+```
+
+For cron, keep the three `export` lines in a file that only you can read (`chmod 600 ~/.igraal-env`) rather than in the crontab. Every day at 9:05:
+
+```cron
+5 9 * * * . "$HOME/.igraal-env" && python3 /path/to/igraal-watcher/igraal-watcher.py >> "$HOME/igraal-watcher.log" 2>&1
+```
+
 ## Configuration
 
-In `igraal-watcher.py`:
+The defaults are in `igraal-watcher.py`. The options above override them for one run:
 
 | Parameter | Description | Recommended values |
 |---|---|---|
@@ -91,13 +112,14 @@ Run the script once in a terminal first, so that `config.json` exists: a schedul
    - Arguments: `C:\path\to\igraal-watcher.py`
    - Start in: `C:\path\to\` (optional: `config.json` and `seen.json` are always read next to the script)
 
-The result code shown by Task Scheduler:
+The exit code, shown by Task Scheduler:
 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
 | `1` | Incomplete scan or Discord message refused |
-| `2` | `config.json` missing or invalid: run `--setup` |
+| `2` | Settings missing or invalid (run `--setup`), or unknown option |
+| `130` | Stopped with Ctrl+C, the normal way to end `--loop` |
 
 ## Tests
 

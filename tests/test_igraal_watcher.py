@@ -3,10 +3,13 @@ import email.message
 import importlib.util
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -37,7 +40,6 @@ class WatcherTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.w.CONFIG_FILE = Path(folder.name, "config.json")
         self.w.SEEN_FILE = Path(folder.name, "seen.json")
-        self.w.MIN_DELAY_BETWEEN_REQUESTS = 0
         self.w.BACKOFF_BASE = 0.001
         self.offers = {}         # idPool -> value, None (no cashback) or Exception
         self.sent = []           # payloads accepted by Discord
@@ -45,6 +47,11 @@ class WatcherTest(unittest.TestCase):
         self.list_error = None
         self.output = io.StringIO()
         patcher = mock.patch.object(self.w, "http_post_json", self.fake_post)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Tests with real settings must not depend on the shell that runs them.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("IGRAAL_")}
+        patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -187,6 +194,70 @@ class WatcherTest(unittest.TestCase):
             self.assertEqual(self.main(), 2, content)
             self.assertEqual(self.w.CONFIG_FILE.read_text(encoding="utf-8"), content)
 
+    def test_environment_replaces_config_file(self):
+        self.save_config(ping_id=42)
+        self.offers = {1: 100}
+        os.environ.update(IGRAAL_WEBHOOK=WEBHOOK + "x", IGRAAL_PING_ID="7", IGRAAL_PING_TYPE="user")
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.w.CONFIG["discord_webhook"], WEBHOOK + "x")
+        self.assertEqual(self.alerts()[0]["content"], "<@7>")
+        del os.environ["IGRAAL_PING_ID"], os.environ["IGRAAL_PING_TYPE"]
+        self.assertEqual(self.w.load_config()["ping_id"], "")
+        for name, value in (("IGRAAL_WEBHOOK", "https://evil.example"), ("IGRAAL_PING_TYPE", "all")):
+            with mock.patch.dict(os.environ, {name: value}):
+                self.assertEqual(self.main(), 2)
+        self.assertIn("IGRAAL_* environment", self.output.getvalue())
+
+    def test_threshold_and_top(self):
+        self.save_config()
+        self.offers = {1: 85, 2: 79, 3: 5}
+        self.assertEqual(self.main("--threshold", "80", "--top", "2"), 0)
+        self.assertIn("80% offer", json.dumps(self.alerts()))
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("Top 2 cashbacks", json.dumps(self.sent))
+
+    def test_option_bounds(self):
+        bad = [("--workers", v) for v in ("0", "5", "1.5", "x")]
+        bad += [("--delay", v) for v in ("0", "0.14", "-1", "nan", "inf")]
+        bad += [("--threshold", v) for v in ("0", "-5", "nan", "1e9")]
+        bad += [("--top", v) for v in ("0", "26")]
+        bad += [("--loop", v) for v in ("0", "0.5", "-1", "nan", "inf")]
+        for option in bad:
+            with self.subTest(option), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    self.w.parse_args([f"{option[0]}={option[1]}"])
+                self.assertEqual(raised.exception.code, 2)
+        args = self.w.parse_args(["--workers", "4", "--delay", "0.15", "--loop", "1"])
+        self.assertEqual((args.workers, args.delay, args.loop), (4, 0.15, 1))
+
+    def test_loop_announces_once_survives_a_crash_and_stops(self):
+        self.save_config()
+        self.offers = {1: 100}
+        waits = []
+        real_fetch = self.w.fetch_all_retailers
+
+        def fake_sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == 3:
+                raise KeyboardInterrupt
+
+        def crash(test_mode):
+            if len(waits) == 1:
+                raise RuntimeError("boom")
+            return real_fetch(test_mode)
+
+        with mock.patch.object(self.w, "fetch_all_retailers", crash), \
+                mock.patch.object(self.w.time, "sleep", fake_sleep):
+            self.assertEqual(self.main("--loop", "6"), 130)
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("Scan failed: RuntimeError: boom", self.output.getvalue())
+        self.assertTrue(all(21590 < w <= 21600 for w in waits), waits)
+
+    def test_long_lists_say_what_is_missing(self):
+        text = self.w.join_lines(["x" * 100] * 25)
+        self.assertLessEqual(len(text), 1024)
+        self.assertTrue(text.endswith(f"... and {25 - text.count('x' * 100)} more"))
+
     def test_setup_saves_the_answers(self):
         with mock.patch("builtins.input", side_effect=[WEBHOOK, "42", "user"]):
             self.assertEqual(self.main("--setup"), 0)
@@ -205,9 +276,32 @@ class ScheduledRunTest(unittest.TestCase):
             copy = Path(folder, "igraal-watcher.py")
             copy.write_bytes(SCRIPT.read_bytes())
             result = subprocess.run([sys.executable, str(copy)], stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=20, cwd=tempfile.gettempdir())
+                                    capture_output=True, text=True, timeout=20, cwd=tempfile.gettempdir(),
+                                    env={k: v for k, v in os.environ.items() if not k.startswith("IGRAAL_")})
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("--setup", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_ctrl_c_during_a_scan_and_between_two(self):
+        for slow in (True, False):
+            code = (
+                "import importlib.util, sys, time\n"
+                f"spec = importlib.util.spec_from_file_location('w', {str(SCRIPT)!r})\n"
+                "w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)\n"
+                "w.fetch_all_retailers = lambda t: ([{'idPool': i} for i in range(500)], True)\n"
+                "w.http_post_json = lambda *a, **k: (200, '{\"data\": {\"x\": 1}}')\n"
+                + ("" if slow else "w.run = lambda **k: 0\n") +
+                "print('ready', flush=True)\n"
+                "sys.exit(w.main(['--loop', '1', '--dry-run']))\n"
+            )
+            process = subprocess.Popen([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True)
+            process.stdout.readline()
+            time.sleep(1)
+            process.send_signal(signal.SIGINT)
+            out, err = process.communicate(timeout=10)
+            self.assertEqual((process.returncode, err), (130, ""), out)
+            self.assertIn("Stopped.", out)
 
     def test_pythonw_and_legacy_console(self):
         code = (

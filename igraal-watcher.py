@@ -9,12 +9,16 @@ Setup:
   2. On first launch, paste your Discord webhook when prompted
   3. That's it! The webhook is saved in config.json (gitignored)
 
-Options: --test, --dry-run, --setup (see --help)
+Without a console (cron, NAS, Docker): set IGRAAL_WEBHOOK, and optionally
+IGRAAL_PING_ID and IGRAAL_PING_TYPE, instead of using config.json.
+
+Run with --help for the options.
 """
 
 import argparse
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -38,6 +42,7 @@ SEEN_FILE = BASE_DIR / "seen.json"
 EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_CONFIG = 2
+EXIT_INTERRUPTED = 130
 
 # ============================================================
 # GENERAL CONFIG
@@ -54,6 +59,10 @@ MAX_ERROR_RATE = 0.2
 # Performance: 1 (safe), 2 (moderate), 4 (fast)
 MAX_WORKERS = 4
 MIN_DELAY_BETWEEN_REQUESTS = 0.15
+# The command line cannot go faster than the "Fast" profile of the README.
+FASTEST_WORKERS = 4
+FASTEST_DELAY = 0.15
+MIN_LOOP_HOURS = 1
 REQUEST_TIMEOUT = 20
 MAX_RETRIES = 4
 BACKOFF_BASE = 2.0
@@ -157,17 +166,34 @@ def check_config(cfg):
 
 
 def load_config():
-    """Return the saved settings, or None when there are none yet."""
+    """Return the settings, or None when there are none yet.
+
+    IGRAAL_WEBHOOK replaces config.json as a whole: mixing the two would ping
+    the role of one server in the webhook of another.
+    """
+    webhook = os.environ.get("IGRAAL_WEBHOOK", "").strip()
+    if webhook:
+        try:
+            return check_config({
+                "discord_webhook": webhook,
+                "ping_id": os.environ.get("IGRAAL_PING_ID"),
+                "ping_type": os.environ.get("IGRAAL_PING_TYPE"),
+            })
+        except ConfigError as e:
+            raise ConfigError(f"IGRAAL_* environment variables: {e}")
+
     try:
         raw = CONFIG_FILE.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as e:
-        raise ConfigError(f"cannot be read: {e}")
+        raise ConfigError(f"config.json cannot be read: {e}")
     try:
         return check_config(json.loads(raw))
     except ValueError as e:
-        raise ConfigError(f"is not valid JSON: {e}")
+        raise ConfigError(f"config.json is not valid JSON: {e}")
+    except ConfigError as e:
+        raise ConfigError(f"config.json: {e}")
 
 
 def is_interactive():
@@ -560,6 +586,10 @@ def join_lines(lines):
         if size > FIELD_VALUE_LIMIT:
             break
         kept.append(line)
+    if len(kept) < len(lines):
+        while kept and len("\n".join(kept)) + 20 > FIELD_VALUE_LIMIT:
+            kept.pop()
+        kept.append(f"... and {len(lines) - len(kept)} more")
     return "\n".join(kept)
 
 
@@ -587,7 +617,7 @@ def build_summary(retailer_count, cashback_count, duration, top_pct, top_fix,
         lines = [f"💯 **{shorten(m['name'], NAME_LIMIT)}** — `{m['value']:g}%`"
                  for m in hits_100]
         fields.append({
-            "name": f"🎉 {len(hits_100)} offer(s) at {THRESHOLD}%+!",
+            "name": f"🎉 {len(hits_100)} offer(s) at {THRESHOLD:g}%+!",
             "value": join_lines(lines[:10]),
             "inline": False,
         })
@@ -611,7 +641,7 @@ def build_summary(retailer_count, cashback_count, duration, top_pct, top_fix,
         "description": f"Scan completed on {time.strftime('%Y-%m-%d at %H:%M:%S')}",
         "color": 0x00C853 if hits_100 else 0x3498DB,
         "fields": fields,
-        "footer": {"text": f"iGraal Watcher · threshold {THRESHOLD}%"},
+        "footer": {"text": f"iGraal Watcher · threshold {THRESHOLD:g}%"},
     }
 
     # No ping here: each new offer pings once, in its own message.
@@ -623,7 +653,7 @@ def build_alert(m):
         "title": shorten(f"💯 {m['value']:g}% CASHBACK  ·  {m['name']}",
                          EMBED_TITLE_LIMIT),
         "color": 0x00C853,
-        "description": f"🚨 **{THRESHOLD}% offer detected!**",
+        "description": f"🚨 **{THRESHOLD:g}% offer detected!**",
     }
     payload = {"content": get_ping(), "embeds": [embed]}
     if m["url"]:  # Discord rejects an empty link
@@ -651,10 +681,10 @@ def announce_hits(hits, without, cashbacks, seen):
 
     new_hits = [m for m in hits if str(m["idPool"]) not in seen]
     if not new_hits:
-        print("\nNo new 100% offer since last run.")
+        print(f"\nNo new {THRESHOLD:g}% offer since last run.")
         return 0
 
-    print(f"\n{len(new_hits)} NEW 100% offer(s)!")
+    print(f"\n{len(new_hits)} NEW {THRESHOLD:g}% offer(s)!")
     failures = 0
     for m in new_hits:
         if not discord_post(build_alert(m)):
@@ -725,7 +755,7 @@ def run(test_mode=False, dry_run=False):
         for i, m in enumerate(top_fix, start=1):
             print(f"  {i:>2}. {m['name']} — {m['value']:g} EUR")
 
-    print(f"\n💯 {len(hits_100)} retailer(s) at {THRESHOLD}%+:")
+    print(f"\n💯 {len(hits_100)} retailer(s) at {THRESHOLD:g}%+:")
     for m in hits_100:
         print(f"  • {m['name']} — {m['value']:g}%")
 
@@ -755,7 +785,21 @@ def run(test_mode=False, dry_run=False):
     return EXIT_OK
 
 
-def main(argv=None):
+def number(kind, low, high):
+    """Argument type: a number of this kind between two bounds."""
+    def parse(text):
+        try:
+            value = kind(text)
+        except ValueError:
+            value = math.nan
+        if not low <= value <= high:  # also false for NaN
+            raise argparse.ArgumentTypeError(
+                f"{text!r} is not a number from {low:g} to {high:g}")
+        return value
+    return parse
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="iGraal cashback watcher")
     parser.add_argument("--test", action="store_true",
                         help=f"scan only {TEST_LIMIT} retailers")
@@ -763,7 +807,43 @@ def main(argv=None):
                         help="print the results without sending anything to Discord")
     parser.add_argument("--setup", action="store_true",
                         help="ask for the Discord settings again, then exit")
-    args = parser.parse_args(argv)
+    parser.add_argument("--threshold", type=number(float, 1, 1000), default=THRESHOLD,
+                        metavar="PERCENT", help="alert threshold (default: %(default)s)")
+    parser.add_argument("--top", type=number(int, 1, 25), default=TOP_SIZE,
+                        metavar="N", help="size of the Top lists, 1 to 25 (default: %(default)s)")
+    parser.add_argument("--workers", type=number(int, 1, FASTEST_WORKERS), default=MAX_WORKERS,
+                        metavar="N", help=f"parallel requests, 1 to {FASTEST_WORKERS} (default: %(default)s)")
+    parser.add_argument("--delay", type=number(float, FASTEST_DELAY, 60),
+                        default=MIN_DELAY_BETWEEN_REQUESTS, metavar="SECONDS",
+                        help=f"delay between requests, at least {FASTEST_DELAY} (default: %(default)s)")
+    parser.add_argument("--loop", type=number(float, MIN_LOOP_HOURS, 168), metavar="HOURS",
+                        help=f"stay running, one scan every HOURS hours ({MIN_LOOP_HOURS} to 168)")
+    return parser.parse_args(argv)
+
+
+def run_forever(hours, **options):
+    """Scan every HOURS hours until Ctrl+C. A failed scan does not end the loop."""
+    interval = hours * 3600
+    while True:
+        start = time.time()
+        try:
+            run(**options)
+        except Exception as e:
+            print(f"\nScan failed: {type(e).__name__}: {e}")
+        wait = max(0.0, min(interval, start + interval - time.time()))
+        print(f"\nNext scan in {format_duration(wait)}. Press Ctrl+C to stop.", flush=True)
+        # Not _stop.wait(): on Windows, Ctrl+C does not interrupt it.
+        time.sleep(wait)
+
+
+def main(argv=None):
+    global THRESHOLD, TOP_SIZE, MAX_WORKERS, MIN_DELAY_BETWEEN_REQUESTS
+
+    args = parse_args(argv)
+    THRESHOLD = args.threshold
+    TOP_SIZE = args.top
+    MAX_WORKERS = args.workers
+    MIN_DELAY_BETWEEN_REQUESTS = args.delay
 
     # A redirected Windows console cannot encode emojis: replace, do not crash.
     for stream in (sys.stdout, sys.stderr):
@@ -778,17 +858,21 @@ def main(argv=None):
             cfg = load_config()
             if cfg is None:
                 if not is_interactive():
-                    raise ConfigError("does not exist yet")
+                    raise ConfigError("no Discord webhook configured")
                 cfg = create_config()
             CONFIG.update(cfg)
-        return run(test_mode=args.test, dry_run=args.dry_run)
+        options = {"test_mode": args.test, "dry_run": args.dry_run}
+        if args.loop:
+            run_forever(args.loop, **options)
+        return run(**options)
     except (ConfigError, EOFError) as e:
-        print(f"\nERROR: config.json {e or 'was not filled in'}.")
-        print("Run this once in a terminal: python igraal-watcher.py --setup")
+        print(f"\nERROR: {e or 'setup was not completed'}.")
+        print("Set IGRAAL_WEBHOOK, or run this once in a terminal: "
+              "python igraal-watcher.py --setup")
         return EXIT_CONFIG
     except KeyboardInterrupt:
-        print("\nInterrupted.")
-        return 130
+        print("\nStopped.")
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":
