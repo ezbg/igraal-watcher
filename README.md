@@ -14,12 +14,14 @@ Python bot that scans the iGraal catalog and sends Discord notifications:
 ## Quick start
 
 ```bash
-git clone https://github.com/cpu-overclocker/igraal-watcher.git
+git clone https://github.com/ezbg/igraal-watcher.git
 cd igraal-watcher
 python igraal-watcher.py
 ```
 
-On the **first launch**, the script will ask you for your Discord webhook URL and save it in `config.json`. You won't be asked again.
+On the **first launch**, the script will ask you for your Discord webhook URL and save it in `config.json`. You won't be asked again. `config.json` is ignored by git: the webhook URL works like a password, do not share it.
+
+To change these settings later, run `python igraal-watcher.py --setup`.
 
 ## Getting a Discord webhook
 
@@ -34,8 +36,8 @@ On the **first launch**, the script will ask you for your Discord webhook URL an
 During setup, the script also asks for an optional "Ping ID". To get it:
 
 1. Enable Developer Mode in Discord: **User Settings** → **Advanced** → **Developer Mode**
-2. Right-click the role → **Copy Role ID**
-3. Paste it during setup
+2. Right-click the role → **Copy Role ID** (or a user → **Copy User ID**)
+3. Paste it during setup, then answer `role` or `user`
 
 Leave empty to disable pings.
 
@@ -45,15 +47,19 @@ Leave empty to disable pings.
 python igraal-watcher.py
 ```
 
-### Test mode
+| Option | Effect |
+|---|---|
+| `--test` | Scan only 50 retailers (about 15 seconds) |
+| `--dry-run` | Print the results, send nothing to Discord, no webhook needed |
+| `--setup` | Ask for the Discord settings again, then exit |
 
-To quickly validate on ~50 retailers (about 15 seconds), open `igraal-watcher.py` and set:
+To check that everything works before the first full scan:
 
-```python
-TEST_MODE = True
+```bash
+python igraal-watcher.py --test --dry-run
 ```
 
-Run the script. If everything looks good, set it back to `False` for the full scan.
+A new 100% offer is announced and pinged once. It is announced again only if it ends and comes back. If Discord refuses the message, the next run retries.
 
 ## Configuration
 
@@ -65,7 +71,6 @@ In `igraal-watcher.py`:
 | `MIN_DELAY_BETWEEN_REQUESTS` | Min delay between requests | 0.4 / 0.3 / 0.15 |
 | `THRESHOLD` | Alert threshold (%) | `100` |
 | `TOP_SIZE` | Number of items in Top lists | `10` |
-| `TEST_MODE` | Quick validation on 50 retailers | `False` |
 
 ### Performance profiles
 
@@ -77,12 +82,30 @@ In `igraal-watcher.py`:
 
 ## Automating with Windows Task Scheduler
 
+Run the script once in a terminal first, so that `config.json` exists: a scheduled task has no console to answer the questions.
+
 1. Open Task Scheduler → Create Basic Task
 2. Trigger: Daily, pick a time
 3. Action: Start a program
    - Program: `python`
    - Arguments: `C:\path\to\igraal-watcher.py`
-   - Start in: `C:\path\to\`
+   - Start in: `C:\path\to\` (optional: `config.json` and `seen.json` are always read next to the script)
+
+The result code shown by Task Scheduler:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Incomplete scan or Discord message refused |
+| `2` | `config.json` missing or invalid: run `--setup` |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The tests replace the network calls: nothing is sent to iGraal or Discord.
 
 ## How it works
 
