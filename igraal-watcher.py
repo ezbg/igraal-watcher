@@ -9,26 +9,40 @@ Setup:
   2. On first launch, paste your Discord webhook when prompted
   3. That's it! The webhook is saved in config.json (gitignored)
 
-Headless / cron / NAS: set IGRAAL_WEBHOOK (and optionally IGRAAL_PING_ID,
-IGRAAL_PING_TYPE) instead of using config.json. Run with --help for options.
+Without a console (cron, NAS, Docker): set IGRAAL_WEBHOOK, and optionally
+IGRAAL_PING_ID and IGRAAL_PING_TYPE, instead of using config.json.
+
+Run with --help for the options.
 """
 
 import argparse
+import http.client
 import json
+import math
 import os
+import re
 import sys
 import threading
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # ============================================================
 # FILES
 # ============================================================
-CONFIG_FILE = Path("config.json")
-SEEN_FILE = Path("seen.json")
+# Next to the script, whatever folder a scheduler starts it from.
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+SEEN_FILE = BASE_DIR / "seen.json"
+
+# Exit codes, so that a scheduler can tell a failed run from a good one.
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_CONFIG = 2
+EXIT_INTERRUPTED = 130
 
 # ============================================================
 # GENERAL CONFIG
@@ -36,16 +50,28 @@ SEEN_FILE = Path("seen.json")
 THRESHOLD = 100
 TOP_SIZE = 10
 
-# Test mode: only scan the first page of retailers (fast validation)
-TEST_MODE = False
+# Number of retailers scanned with --test
 TEST_LIMIT = 50
+
+# Above this share of failed cashback requests, the scan counts as failed.
+MAX_ERROR_RATE = 0.2
 
 # Performance: 1 (safe), 2 (moderate), 4 (fast)
 MAX_WORKERS = 4
 MIN_DELAY_BETWEEN_REQUESTS = 0.15
+# The command line cannot go faster than the "Fast" profile of the README.
+FASTEST_WORKERS = 4
+FASTEST_DELAY = 0.15
+MIN_LOOP_HOURS = 1
 REQUEST_TIMEOUT = 20
 MAX_RETRIES = 4
 BACKOFF_BASE = 2.0
+MAX_WAIT = 120.0
+
+# Discord limits
+EMBED_TITLE_LIMIT = 256
+FIELD_VALUE_LIMIT = 1024
+NAME_LIMIT = 80  # keeps a full top 10 under FIELD_VALUE_LIMIT
 
 # ============================================================
 # API CONFIG
@@ -107,58 +133,101 @@ query ActiveCashbackWithMaxCommission($criteria: CashbackRetailerPoolIdInput) {
 # CONFIG MANAGEMENT
 # ============================================================
 
-def load_or_create_config(interactive=True):
-    """Load config from env vars or config.json, or create it interactively."""
-    env_hook = os.environ.get("IGRAAL_WEBHOOK", "").strip()
-    if env_hook:
-        return {
-            "discord_webhook": env_hook,
-            "ping_id": os.environ.get("IGRAAL_PING_ID", ""),
-            "ping_type": os.environ.get("IGRAAL_PING_TYPE", "role"),
-        }
+WEBHOOK_PATTERN = re.compile(
+    r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w-]+/?(?:\?[\w=&]+)?"
+)
 
-    if CONFIG_FILE.exists():
+
+class ConfigError(Exception):
+    """The settings are missing or unusable."""
+
+
+def write_json(path, data):
+    """Write through a temporary file: an interrupted run never leaves half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def check_config(cfg):
+    if not isinstance(cfg, dict) or not cfg.get("discord_webhook"):
+        raise ConfigError("discord_webhook is missing")
+    webhook = str(cfg["discord_webhook"]).strip()
+    if not WEBHOOK_PATTERN.fullmatch(webhook):
+        raise ConfigError("discord_webhook is not a Discord webhook URL "
+                          "(https://discord.com/api/webhooks/...)")
+    ping_id = str(cfg.get("ping_id") or "").strip()
+    if ping_id and not ping_id.isdigit():
+        raise ConfigError("ping_id must be a numeric Discord ID")
+    ping_type = str(cfg.get("ping_type") or "role").strip()
+    if ping_type not in ("role", "user"):
+        raise ConfigError('ping_type must be "role" or "user"')
+    return {"discord_webhook": webhook, "ping_id": ping_id, "ping_type": ping_type}
+
+
+def load_config():
+    """Return the settings, or None when there are none yet.
+
+    IGRAAL_WEBHOOK replaces config.json as a whole: mixing the two would ping
+    the role of one server in the webhook of another.
+    """
+    webhook = os.environ.get("IGRAAL_WEBHOOK", "").strip()
+    if webhook:
         try:
-            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if cfg.get("discord_webhook"):
-                return cfg
-        except (json.JSONDecodeError, IOError):
-            print("config.json is corrupted, recreating...")
+            return check_config({
+                "discord_webhook": webhook,
+                "ping_id": os.environ.get("IGRAAL_PING_ID"),
+                "ping_type": os.environ.get("IGRAAL_PING_TYPE"),
+            })
+        except ConfigError as e:
+            raise ConfigError(f"IGRAAL_* environment variables: {e}")
 
-    if not interactive or not sys.stdin.isatty():
-        print("ERROR: no webhook configured. Set IGRAAL_WEBHOOK or run once "
-              "interactively to create config.json.")
-        sys.exit(1)
+    try:
+        raw = CONFIG_FILE.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise ConfigError(f"config.json cannot be read: {e}")
+    try:
+        return check_config(json.loads(raw))
+    except ValueError as e:
+        raise ConfigError(f"config.json is not valid JSON: {e}")
+    except ConfigError as e:
+        raise ConfigError(f"config.json: {e}")
 
+
+def is_interactive():
+    # sys.stdin is None under pythonw.exe.
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def create_config():
+    """Ask for the settings on the console and save them."""
     print("=" * 60)
-    print("  First-time setup")
+    print("  Setup")
     print("=" * 60)
     print()
     print("Please paste your Discord webhook URL.")
     print("(Server Settings -> Integrations -> Webhooks -> New Webhook)")
     print()
     webhook = input("Webhook URL: ").strip()
-
-    if not webhook.startswith("https://discord.com/api/webhooks/"):
-        print("\nERROR: that doesn't look like a valid Discord webhook URL.")
-        print("       It should start with https://discord.com/api/webhooks/")
-        sys.exit(1)
+    check_config({"discord_webhook": webhook})
 
     print()
     print("Optional: role or user ID to ping on 100% alerts.")
     print("(Leave empty to disable ping)")
     ping_id = input("Ping ID (optional): ").strip()
+    ping_type = "role"
+    if ping_id:
+        answer = input("Is it a role or a user? [role/user] (role): ").strip().lower()
+        ping_type = answer or "role"
 
-    cfg = {
+    cfg = check_config({
         "discord_webhook": webhook,
         "ping_id": ping_id,
-        "ping_type": "role",
-    }
-
-    CONFIG_FILE.write_text(
-        json.dumps(cfg, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+        "ping_type": ping_type,
+    })
+    write_json(CONFIG_FILE, cfg)
     print()
     print("Saved to config.json (this file is gitignored).")
     print("=" * 60)
@@ -166,28 +235,36 @@ def load_or_create_config(interactive=True):
     return cfg
 
 
-# Filled in by main() so that importing this module has no side effects.
-DISCORD_WEBHOOK = ""
-PING_ID = ""
-PING_TYPE = "role"
-DRY_RUN = False
+# Filled by main()
+CONFIG = {"discord_webhook": "", "ping_id": "", "ping_type": "role"}
 
 
 # ============================================================
 # RATE LIMITER
 # ============================================================
 _rate_lock = threading.Lock()
-_last_request_time = 0.0
+_next_request_time = 0.0
+_stop = threading.Event()
 
 
 def rate_limit():
-    global _last_request_time
+    """Space out the requests of all the workers."""
+    global _next_request_time
+    while not _stop.is_set():
+        with _rate_lock:
+            now = time.monotonic()
+            wait = _next_request_time - now
+            if wait <= 0:
+                _next_request_time = now + MIN_DELAY_BETWEEN_REQUESTS
+                return
+        _stop.wait(min(wait, 1.0))
+
+
+def pause_all(seconds):
+    """Hold back every worker, not only the one that was told to slow down."""
+    global _next_request_time
     with _rate_lock:
-        now = time.time()
-        wait = MIN_DELAY_BETWEEN_REQUESTS - (now - _last_request_time)
-        if wait > 0:
-            time.sleep(wait)
-        _last_request_time = time.time()
+        _next_request_time = max(_next_request_time, time.monotonic() + seconds)
 
 
 # ============================================================
@@ -195,15 +272,29 @@ def rate_limit():
 # ============================================================
 
 def get_ping():
-    if not PING_ID:
+    if not CONFIG["ping_id"]:
         return ""
-    return f"<@&{PING_ID}>" if PING_TYPE == "role" else f"<@{PING_ID}>"
+    prefix = "@&" if CONFIG["ping_type"] == "role" else "@"
+    return f"<{prefix}{CONFIG['ping_id']}>"
+
+
+def allowed_mentions():
+    """Only the configured ID may be pinged, whatever a retailer is called."""
+    if not CONFIG["ping_id"]:
+        return {"parse": []}
+    key = "roles" if CONFIG["ping_type"] == "role" else "users"
+    return {"parse": [], key: [CONFIG["ping_id"]]}
 
 
 def webhook_url():
-    base = DISCORD_WEBHOOK.rstrip("/")
+    base = CONFIG["discord_webhook"].rstrip("/")
     sep = "&" if "?" in base else "?"
     return f"{base}{sep}with_components=true"
+
+
+def shorten(text, limit):
+    text = str(text or "?")
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def format_duration(seconds):
@@ -213,6 +304,10 @@ def format_duration(seconds):
 
 
 def render_bar(done, total, label="", width=28):
+    if sys.stdout is None or not sys.stdout.isatty():
+        if done == total:
+            print(f"  {done}/{total}  {label}")
+        return
     ratio = done / total if total else 0
     filled = int(width * ratio)
     bar = "█" * filled + "░" * (width - filled)
@@ -226,11 +321,22 @@ def render_bar(done, total, label="", width=28):
 # HTTP (stdlib only)
 # ============================================================
 
-def http_post_json(url, payload):
+def http_post_json(url, payload, headers=None):
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=HEADERS, method="POST")
+    req = urllib.request.Request(url, data=data, headers=headers or HEADERS,
+                                 method="POST")
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
         return resp.status, resp.read().decode("utf-8")
+
+
+def retry_delay(error, attempt):
+    """Seconds to wait after an HTTP error: Retry-After if given, else backoff."""
+    delay = BACKOFF_BASE ** attempt
+    try:
+        delay = max(delay, float(error.headers.get("Retry-After")))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return min(delay, MAX_WAIT)
 
 
 def gql_request(query, variables):
@@ -239,55 +345,62 @@ def gql_request(query, variables):
 
     for attempt in range(MAX_RETRIES + 1):
         rate_limit()
+        if _stop.is_set():
+            return None, "interrupted"
+        wait = BACKOFF_BASE ** attempt
         try:
-            status, body = http_post_json(GRAPHQL_URL, payload)
-
-            if status == 200:
-                data = json.loads(body)
-                if "errors" in data:
-                    return None, f"GraphQL: {data['errors'][0].get('message', '?')}"
-                return data.get("data"), None
-
-            if status == 429:
-                wait = BACKOFF_BASE ** attempt
-                print(f"\n  429 — waiting {wait:.0f}s "
-                      f"(attempt {attempt + 1}/{MAX_RETRIES + 1})", flush=True)
-                time.sleep(wait)
-                last_err = "HTTP 429"
-                continue
-
-            return None, f"HTTP {status}"
+            _, body = http_post_json(GRAPHQL_URL, payload)
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                return None, "unexpected response"
+            if data.get("errors"):
+                first = data["errors"][0] if isinstance(data["errors"], list) else {}
+                message = first.get("message") if isinstance(first, dict) else None
+                return None, f"GraphQL: {message or '?'}"
+            return data.get("data"), None
 
         except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code}"
+            if e.code != 429 and e.code < 500:
+                return None, last_err
+            wait = retry_delay(e, attempt)
             if e.code == 429:
-                wait = BACKOFF_BASE ** attempt
-                print(f"\n  429 — waiting {wait:.0f}s", flush=True)
-                time.sleep(wait)
-                last_err = "HTTP 429"
-                continue
-            if 500 <= e.code < 600:
-                time.sleep(BACKOFF_BASE ** attempt)
-                last_err = f"HTTP {e.code}"
-                continue
-            return None, f"HTTP {e.code}"
-        except Exception as e:
-            time.sleep(BACKOFF_BASE ** attempt)
-            last_err = str(e)
-            continue
+                print(f"\n  429: all requests paused for {wait:.0f}s", flush=True)
+                pause_all(wait)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            last_err = str(e) or type(e).__name__
+
+        if attempt < MAX_RETRIES:
+            _stop.wait(wait)
 
     return None, last_err or "failed after retries"
 
 
 def discord_post(payload):
-    if DRY_RUN:
-        print("  [dry-run] Discord payload not sent.")
-        return True
-    try:
-        status, _ = http_post_json(webhook_url(), payload)
-        return status in (200, 204)
-    except Exception as e:
-        print(f"  Discord error: {e}")
-        return False
+    payload = dict(payload, allowed_mentions=allowed_mentions())
+    headers = {"Content-Type": "application/json",
+               "User-Agent": HEADERS["User-Agent"]}
+    error = ""
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            http_post_json(webhook_url(), payload, headers)
+            return True
+        except urllib.error.HTTPError as e:
+            error = f"HTTP {e.code}"
+            if e.code != 429 and e.code < 500:
+                try:
+                    error += f" {e.read(300).decode('utf-8', 'replace')}"
+                except OSError:
+                    pass
+                break
+            wait = retry_delay(e, attempt)
+        except (OSError, http.client.HTTPException) as e:
+            error = str(getattr(e, "reason", e))
+            wait = BACKOFF_BASE ** attempt
+        if attempt < MAX_RETRIES:
+            _stop.wait(wait)
+    print(f"  Discord error: {error}")
+    return False
 
 
 # ============================================================
@@ -295,37 +408,38 @@ def discord_post(payload):
 # ============================================================
 
 def load_seen():
-    if SEEN_FILE.exists():
-        try:
-            return json.loads(SEEN_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            print("  seen.json is corrupted, starting fresh.")
+    """Offers already announced, by retailer ID (always a string, as in JSON)."""
+    try:
+        seen = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        if isinstance(seen, dict):
+            return seen
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        pass
+    print("  seen.json is unreadable, starting over: "
+          "current offers will be announced again.")
     return {}
 
 
 def save_seen(seen):
-    if DRY_RUN:
-        return
-    SEEN_FILE.write_text(
-        json.dumps(seen, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    write_json(SEEN_FILE, seen)
 
 
 # ============================================================
 # STEP 1: FETCH ALL RETAILERS
 # ============================================================
 
-def fetch_all_retailers():
-    """Fetch all retailers. In TEST_MODE, only fetch one page."""
-    max_pages = 1 if TEST_MODE else MAX_RETAILER_PAGES
+def fetch_all_retailers(test_mode=False):
+    """Return (retailers, complete). In test mode, only fetch one page."""
+    max_pages = 1 if test_mode else MAX_RETAILER_PAGES
     print(f"  Fetching retailers (size={RETAILER_PAGE_SIZE}, "
           f"max {max_pages} page(s))...")
 
     all_retailers = {}
-    page = 1
+    complete = test_mode
 
-    while page <= max_pages:
+    for page in range(1, max_pages + 1):
         variables = {"input": {
             "country": COUNTRY,
             "filter": {"published": True},
@@ -336,38 +450,40 @@ def fetch_all_retailers():
         data, err = gql_request(QUERY_RETAILERS, variables)
         if err:
             print(f"\n  Page {page}: {err}")
+            complete = False
             break
 
-        items = (data or {}).get("retailersByFilter", {}) \
-                           .get("retailers", {}) \
-                           .get("data", [])
-        if not items:
-            break
-
+        by_filter = (data or {}).get("retailersByFilter") or {}
+        items = (by_filter.get("retailers") or {}).get("data") or []
         for item in items:
-            ret = item.get("retailer")
+            ret = (item or {}).get("retailer")
             if ret and ret.get("idPool"):
                 all_retailers[ret["idPool"]] = ret
 
         print(f"    Page {page:>2}: {len(items):>3} (total {len(all_retailers)})")
 
         if len(items) < RETAILER_PAGE_SIZE:
+            complete = True
             break
-        page += 1
 
     print(f"  {len(all_retailers)} retailers fetched.")
-    return list(all_retailers.values())
+    return list(all_retailers.values()), complete
 
 
 # ============================================================
 # STEP 2: FETCH CASHBACK PER RETAILER
 # ============================================================
 
+class FetchError(Exception):
+    """The API did not answer: this says nothing about the offer."""
+
+
 def fetch_cashback(retailer):
+    """Return the best cashback, or None when the retailer has none."""
     variables = {"criteria": {"idClient": ID_CLIENT, "idPool": retailer["idPool"]}}
     data, err = gql_request(QUERY_CASHBACK, variables)
     if err or not data:
-        return None
+        raise FetchError(err or "empty response")
 
     container = data.get("activeCashbackWithMaxCommission") or {}
     inner = (container.get("data") or {}).get("retailer")
@@ -381,15 +497,17 @@ def fetch_cashback(retailer):
     max_comm = cash_data.get("maxCommission") or {}
     value = max_comm.get("value")
     ctype = max_comm.get("type")
-    if value is None:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
         return None
 
-    landing = (inner.get("landingPage") or {}).get("url", "")
-    url = f"{BASE_URL}/{landing.lstrip('/')}" if landing else ""
+    landing = (inner.get("landingPage") or {}).get("url") or ""
+    url = urllib.parse.urljoin(f"{BASE_URL}/", landing) if landing else ""
 
     return {
-        "idPool": inner.get("idPool"),
-        "name": inner.get("name"),
+        "idPool": retailer["idPool"],
+        "name": inner.get("name") or retailer.get("name") or "?",
         "value": value,
         "type": ctype,
         "url": url,
@@ -398,39 +516,53 @@ def fetch_cashback(retailer):
 
 
 def fetch_all_cashbacks(retailers):
+    """Return (cashbacks, IDs without cashback, number of failed requests)."""
     total = len(retailers)
     print(f"\n  Fetching cashback for {total} retailers "
           f"({MAX_WORKERS} workers, delay {MIN_DELAY_BETWEEN_REQUESTS}s)...\n")
 
     results = []
+    without = set()
     failed = 0
     done = 0
+    last_error = ""
     start = time.time()
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {executor.submit(fetch_cashback, r): r for r in retailers}
-        for future in as_completed(futures):
-            done += 1
-            try:
-                res = future.result()
-                if res:
-                    results.append(res)
-                else:
+        try:
+            for future in as_completed(futures):
+                done += 1
+                try:
+                    res = future.result()
+                    if res:
+                        results.append(res)
+                    else:
+                        without.add(str(futures[future]["idPool"]))
+                except Exception as e:
                     failed += 1
-            except Exception:
-                failed += 1
+                    last_error = str(e) or type(e).__name__
 
-            if done % 25 == 0 or done == total:
-                elapsed = time.time() - start
-                render_bar(done, total,
-                           label=(f"{len(results)} OK, {failed} without "
-                                  f"— {format_duration(elapsed)}"))
+                if done % 25 == 0 and done < total:
+                    elapsed = time.time() - start
+                    render_bar(done, total,
+                               label=(f"{len(results)} OK, {len(without)} without, "
+                                      f"{failed} failed, {format_duration(elapsed)}"))
+        except BaseException:
+            # Ctrl+C: drop the queue instead of finishing the whole scan.
+            _stop.set()
+            for future in futures:
+                future.cancel()
+            raise
 
     elapsed = time.time() - start
     render_bar(done, total, label=f"done in {format_duration(elapsed)}")
     print()
-    print(f"  {len(results)} retailers with cashback, {failed} without")
-    return results
+    print(f"  {len(results)} retailers with cashback, {len(without)} without, "
+          f"{failed} failed")
+    if failed:
+        print(f"  Last error: {last_error}")
+    return results, without, failed
 
 
 # ============================================================
@@ -442,17 +574,27 @@ def build_top_field(items, is_percent=True):
     for i, m in enumerate(items, start=1):
         medal = ["🥇", "🥈", "🥉"][i - 1] if i <= 3 else f"`{i:>2}.`"
         val_str = f"{m['value']:g}%" if is_percent else f"{m['value']:g} EUR"
-        lines.append(f"{medal} **{m['name']}** — `{val_str}`")
-    return truncate_field("\n".join(lines)) if lines else "_None_"
+        lines.append(f"{medal} **{shorten(m['name'], NAME_LIMIT)}** — `{val_str}`")
+    return join_lines(lines) if lines else "_None_"
 
 
-def truncate_field(text, limit=1024):
-    """Discord rejects embed field values longer than 1024 characters."""
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+def join_lines(lines):
+    """Join whole lines without going over the size Discord accepts for a field."""
+    kept, size = [], 0
+    for line in lines:
+        size += len(line) + 1
+        if size > FIELD_VALUE_LIMIT:
+            break
+        kept.append(line)
+    if len(kept) < len(lines):
+        while kept and len("\n".join(kept)) + 20 > FIELD_VALUE_LIMIT:
+            kept.pop()
+        kept.append(f"... and {len(lines) - len(kept)} more")
+    return "\n".join(kept)
 
 
-def send_summary(retailer_count, cashback_count, duration, top_pct, top_fix, hits_100):
-    print("  Sending Discord summary...")
+def build_summary(retailer_count, cashback_count, duration, top_pct, top_fix,
+                  hits_100, warning=""):
 
     fields = [{
         "name": "📊 Scan",
@@ -464,11 +606,19 @@ def send_summary(retailer_count, cashback_count, duration, top_pct, top_fix, hit
         "inline": False,
     }]
 
-    if hits_100:
-        lines = [f"💯 **{m['name']}** — `{m['value']:g}%`" for m in hits_100]
+    if warning:
         fields.append({
-            "name": f"🎉 {len(hits_100)} offer(s) at {THRESHOLD}%+!",
-            "value": truncate_field("\n".join(lines[:10])),
+            "name": "⚠️ Incomplete scan",
+            "value": shorten(warning, FIELD_VALUE_LIMIT),
+            "inline": False,
+        })
+
+    if hits_100:
+        lines = [f"💯 **{shorten(m['name'], NAME_LIMIT)}** — `{m['value']:g}%`"
+                 for m in hits_100]
+        fields.append({
+            "name": f"🎉 {len(hits_100)} offer(s) at {THRESHOLD:g}%+!",
+            "value": join_lines(lines[:10]),
             "inline": False,
         })
 
@@ -491,68 +641,100 @@ def send_summary(retailer_count, cashback_count, duration, top_pct, top_fix, hit
         "description": f"Scan completed on {time.strftime('%Y-%m-%d at %H:%M:%S')}",
         "color": 0x00C853 if hits_100 else 0x3498DB,
         "fields": fields,
-        "footer": {"text": f"iGraal Watcher · threshold {THRESHOLD}%"},
+        "footer": {"text": f"iGraal Watcher · threshold {THRESHOLD:g}%"},
     }
 
-    discord_post({
-        "content": get_ping() if hits_100 else "",
-        "embeds": [embed],
-    })
+    # No ping here: each new offer pings once, in its own message.
+    return {"embeds": [embed]}
 
 
-def notify_100(m):
-    url = m["url"] or m.get("merchantUrl") or BASE_URL
+def build_alert(m):
     embed = {
-        "title": f"💯 {m['value']:g}% CASHBACK  ·  {m['name']}",
-        "url": url,
+        "title": shorten(f"💯 {m['value']:g}% CASHBACK  ·  {m['name']}",
+                         EMBED_TITLE_LIMIT),
         "color": 0x00C853,
-        "description": f"🚨 **{THRESHOLD}%+ offer detected!**",
+        "description": f"🚨 **{THRESHOLD:g}% offer detected!**",
     }
-    return discord_post({
-        "content": get_ping(),
-        "embeds": [embed],
-        "components": [{
+    payload = {"content": get_ping(), "embeds": [embed]}
+    if m["url"]:  # Discord rejects an empty link
+        embed["url"] = m["url"]
+        payload["components"] = [{
             "type": 1,
             "components": [
-                {"type": 2, "style": 5, "label": "View offer", "url": url},
+                {"type": 2, "style": 5, "label": "View offer", "url": m["url"]},
             ],
-        }],
-    })
+        }]
+    return payload
+
+
+def announce_hits(hits, without, cashbacks, seen):
+    """Announce the offers not seen yet. Return the number of failed messages.
+
+    An offer is remembered only once Discord accepted its message, and forgotten
+    once the API confirms that it ended, so that its return is announced again.
+    """
+    ended = without | {str(m["idPool"]) for m in cashbacks}
+    ended -= {str(m["idPool"]) for m in hits}
+    for key in ended & set(seen):
+        del seen[key]
+    save_seen(seen)
+
+    new_hits = [m for m in hits if str(m["idPool"]) not in seen]
+    if not new_hits:
+        print(f"\nNo new {THRESHOLD:g}% offer since last run.")
+        return 0
+
+    print(f"\n{len(new_hits)} NEW {THRESHOLD:g}% offer(s)!")
+    failures = 0
+    for m in new_hits:
+        if not discord_post(build_alert(m)):
+            failures += 1
+            print(f"  {m['name']} -> FAILED (will be retried on the next run)")
+            continue
+        print(f"  {m['name']} -> OK")
+        seen[str(m["idPool"])] = {
+            "name": m["name"],
+            "value": m["value"],
+            "detectedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        save_seen(seen)
+    return failures
 
 
 # ============================================================
 # MAIN
 # ============================================================
 
-def run_once():
+def run(test_mode=False, dry_run=False):
     print("=" * 60)
     print("  iGraal Cashback Watcher")
     print("=" * 60)
     print(f"  Workers: {MAX_WORKERS}, delay: {MIN_DELAY_BETWEEN_REQUESTS}s")
-    if TEST_MODE:
+    if test_mode:
         print(f"  TEST MODE: {TEST_LIMIT} retailers max")
+    if dry_run:
+        print("  DRY RUN: nothing is sent to Discord")
     print("=" * 60)
 
     print("\nSTEP 1/2: Retailers")
-    t0 = time.time()
-    retailers = fetch_all_retailers()
-    t1 = time.time()
+    start = time.time()
+    retailers, complete = fetch_all_retailers(test_mode)
 
     if not retailers:
         print("No retailers. Aborting.")
-        return
+        return EXIT_FAILURE
 
-    if TEST_MODE:
+    if test_mode:
         retailers = retailers[:TEST_LIMIT]
         print(f"  Test mode: {len(retailers)} retailers")
 
     print("\nSTEP 2/2: Cashback per retailer")
-    cashbacks = fetch_all_cashbacks(retailers)
-    t2 = time.time()
+    cashbacks, without, failed = fetch_all_cashbacks(retailers)
+    duration = time.time() - start
 
     if not cashbacks:
         print("No cashback. Aborting.")
-        return
+        return EXIT_FAILURE
 
     top_pct = sorted(
         [m for m in cashbacks if m["type"] == "PERCENTAGE" and m["value"] > 0],
@@ -573,99 +755,125 @@ def run_once():
         for i, m in enumerate(top_fix, start=1):
             print(f"  {i:>2}. {m['name']} — {m['value']:g} EUR")
 
-    print(f"\n💯 {len(hits_100)} retailer(s) at {THRESHOLD}%+:")
+    print(f"\n💯 {len(hits_100)} retailer(s) at {THRESHOLD:g}%+:")
     for m in hits_100:
         print(f"  • {m['name']} — {m['value']:g}%")
 
+    problems = []
+    if not complete:
+        problems.append("The retailer list could not be fetched completely.")
+    if failed:
+        problems.append(f"{failed} of {len(retailers)} retailers could not be checked.")
+    scan_failed = not complete or failed > len(retailers) * MAX_ERROR_RATE
+
     print()
-    send_summary(
-        len(retailers), len(cashbacks),
-        (t1 - t0) + (t2 - t1),
-        top_pct, top_fix, hits_100,
-    )
+    if dry_run:
+        print("Dry run: no message sent, seen.json unchanged.")
+        return EXIT_FAILURE if scan_failed else EXIT_OK
 
-    seen = load_seen()
-    # Forget offers that dropped below the threshold, so that they are
-    # announced again the next time they reach it.
-    current_ids = {m["idPool"] for m in hits_100}
-    expired = [k for k in seen if k not in current_ids]
-    for k in expired:
-        del seen[k]
-    if expired:
-        save_seen(seen)
+    print("  Sending Discord summary...")
+    summary_ok = discord_post(build_summary(
+        len(retailers), len(cashbacks), duration,
+        top_pct, top_fix, hits_100, " ".join(problems),
+    ))
+    failures = announce_hits(hits_100, without, cashbacks, load_seen())
 
-    if hits_100:
-        new_hits = [m for m in hits_100 if m["idPool"] not in seen]
-        if new_hits:
-            print(f"\n{len(new_hits)} NEW 100% offer(s)!")
-            for m in new_hits:
-                ok = notify_100(m)
-                print(f"  {m['name']} -> {'OK' if ok else 'FAILED'}")
-                seen[m["idPool"]] = {
-                    "name": m["name"],
-                    "value": m["value"],
-                    "detectedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
-                }
-            save_seen(seen)
-        else:
-            print("\nNo new 100% offer since last run.")
-
+    if scan_failed or failures or not summary_ok:
+        print("\nDone, with errors (see above).")
+        return EXIT_FAILURE
     print("\nDone.")
+    return EXIT_OK
+
+
+def number(kind, low, high):
+    """Argument type: a number of this kind between two bounds."""
+    def parse(text):
+        try:
+            value = kind(text)
+        except ValueError:
+            value = math.nan
+        if not low <= value <= high:  # also false for NaN
+            raise argparse.ArgumentTypeError(
+                f"{text!r} is not a number from {low:g} to {high:g}")
+        return value
+    return parse
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="iGraal cashback watcher")
-    p.add_argument("--test", action="store_true",
-                   help=f"quick scan of {TEST_LIMIT} retailers")
-    p.add_argument("--threshold", type=float, default=THRESHOLD,
-                   help="alert threshold in %% (default: %(default)s)")
-    p.add_argument("--workers", type=int, default=MAX_WORKERS,
-                   help="parallel requests (default: %(default)s)")
-    p.add_argument("--delay", type=float, default=MIN_DELAY_BETWEEN_REQUESTS,
-                   help="min delay between requests in s (default: %(default)s)")
-    p.add_argument("--top", type=int, default=TOP_SIZE,
-                   help="size of the Top lists (default: %(default)s)")
-    p.add_argument("--dry-run", action="store_true",
-                   help="scan and print results without posting to Discord")
-    p.add_argument("--loop", type=float, metavar="HOURS",
-                   help="run forever, one scan every HOURS hours")
-    return p.parse_args(argv)
+    parser = argparse.ArgumentParser(description="iGraal cashback watcher")
+    parser.add_argument("--test", action="store_true",
+                        help=f"scan only {TEST_LIMIT} retailers")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the results without sending anything to Discord")
+    parser.add_argument("--setup", action="store_true",
+                        help="ask for the Discord settings again, then exit")
+    parser.add_argument("--threshold", type=number(float, 1, 1000), default=THRESHOLD,
+                        metavar="PERCENT", help="alert threshold (default: %(default)s)")
+    parser.add_argument("--top", type=number(int, 1, 25), default=TOP_SIZE,
+                        metavar="N", help="size of the Top lists, 1 to 25 (default: %(default)s)")
+    parser.add_argument("--workers", type=number(int, 1, FASTEST_WORKERS), default=MAX_WORKERS,
+                        metavar="N", help=f"parallel requests, 1 to {FASTEST_WORKERS} (default: %(default)s)")
+    parser.add_argument("--delay", type=number(float, FASTEST_DELAY, 60),
+                        default=MIN_DELAY_BETWEEN_REQUESTS, metavar="SECONDS",
+                        help=f"delay between requests, at least {FASTEST_DELAY} (default: %(default)s)")
+    parser.add_argument("--loop", type=number(float, MIN_LOOP_HOURS, 168), metavar="HOURS",
+                        help=f"stay running, one scan every HOURS hours ({MIN_LOOP_HOURS} to 168)")
+    return parser.parse_args(argv)
+
+
+def run_forever(hours, **options):
+    """Scan every HOURS hours until Ctrl+C. A failed scan does not end the loop."""
+    interval = hours * 3600
+    while True:
+        start = time.time()
+        try:
+            run(**options)
+        except Exception as e:
+            print(f"\nScan failed: {type(e).__name__}: {e}")
+        wait = max(0.0, min(interval, start + interval - time.time()))
+        print(f"\nNext scan in {format_duration(wait)}. Press Ctrl+C to stop.", flush=True)
+        # Not _stop.wait(): on Windows, Ctrl+C does not interrupt it.
+        time.sleep(wait)
 
 
 def main(argv=None):
-    global DISCORD_WEBHOOK, PING_ID, PING_TYPE, DRY_RUN
-    global TEST_MODE, THRESHOLD, MAX_WORKERS, MIN_DELAY_BETWEEN_REQUESTS, TOP_SIZE
+    global THRESHOLD, TOP_SIZE, MAX_WORKERS, MIN_DELAY_BETWEEN_REQUESTS
 
     args = parse_args(argv)
-    TEST_MODE = TEST_MODE or args.test
     THRESHOLD = args.threshold
-    MAX_WORKERS = max(1, args.workers)
-    MIN_DELAY_BETWEEN_REQUESTS = max(0.0, args.delay)
-    TOP_SIZE = max(1, args.top)
-    DRY_RUN = args.dry_run
+    TOP_SIZE = args.top
+    MAX_WORKERS = args.workers
+    MIN_DELAY_BETWEEN_REQUESTS = args.delay
 
-    if not DRY_RUN:
-        cfg = load_or_create_config()
-        DISCORD_WEBHOOK = cfg["discord_webhook"]
-        PING_ID = str(cfg.get("ping_id", "")).strip()
-        PING_TYPE = str(cfg.get("ping_type", "role")).strip()
+    # A redirected Windows console cannot encode emojis: replace, do not crash.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
-    if not args.loop:
-        run_once()
-        return
-
-    interval = max(0.1, args.loop) * 3600
-    while True:
-        try:
-            run_once()
-        except Exception as e:  # keep the loop alive on transient errors
-            print(f"\nScan failed: {e}")
-        print(f"Next scan in {format_duration(interval)}.")
-        time.sleep(interval)
+    try:
+        if args.setup:
+            create_config()
+            return EXIT_OK
+        if not args.dry_run:
+            cfg = load_config()
+            if cfg is None:
+                if not is_interactive():
+                    raise ConfigError("no Discord webhook configured")
+                cfg = create_config()
+            CONFIG.update(cfg)
+        options = {"test_mode": args.test, "dry_run": args.dry_run}
+        if args.loop:
+            run_forever(args.loop, **options)
+        return run(**options)
+    except (ConfigError, EOFError) as e:
+        print(f"\nERROR: {e or 'setup was not completed'}.")
+        print("Set IGRAAL_WEBHOOK, or run this once in a terminal: "
+              "python igraal-watcher.py --setup")
+        return EXIT_CONFIG
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    sys.exit(main())

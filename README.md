@@ -19,7 +19,9 @@ cd igraal-watcher
 python igraal-watcher.py
 ```
 
-On the **first launch**, the script will ask you for your Discord webhook URL and save it in `config.json`. You won't be asked again.
+On the **first launch**, the script will ask you for your Discord webhook URL and save it in `config.json`. You won't be asked again. `config.json` is ignored by git: the webhook URL works like a password, do not share it.
+
+To change these settings later, run `python igraal-watcher.py --setup`.
 
 ## Getting a Discord webhook
 
@@ -34,8 +36,8 @@ On the **first launch**, the script will ask you for your Discord webhook URL an
 During setup, the script also asks for an optional "Ping ID". To get it:
 
 1. Enable Developer Mode in Discord: **User Settings** → **Advanced** → **Developer Mode**
-2. Right-click the role → **Copy Role ID**
-3. Paste it during setup
+2. Right-click the role → **Copy Role ID** (or a user → **Copy User ID**)
+3. Paste it during setup, then answer `role` or `user`
 
 Leave empty to disable pings.
 
@@ -45,42 +47,44 @@ Leave empty to disable pings.
 python igraal-watcher.py
 ```
 
-### Command-line options
+| Option | Effect |
+|---|---|
+| `--test` | Scan only 50 retailers (about 15 seconds) |
+| `--dry-run` | Print the results, send nothing to Discord, no webhook needed |
+| `--setup` | Ask for the Discord settings again, then exit |
+| `--threshold 80` | Alert from 80% instead of 100% |
+| `--top 5` | Size of the Top lists, 1 to 25 |
+| `--workers 2 --delay 0.3` | Slow the scan down (here the Moderate profile). Limits: 4 workers at most, 0.15 s at least |
+| `--loop 6` | Stay running, one scan every 6 hours (1 to 168). Stop with Ctrl+C |
+
+To check that everything works before the first full scan:
 
 ```bash
-python igraal-watcher.py --test          # quick scan of 50 retailers (~15 s)
-python igraal-watcher.py --dry-run       # print results, post nothing to Discord
-python igraal-watcher.py --threshold 80  # alert from 80% instead of 100%
-python igraal-watcher.py --workers 2 --delay 0.3   # "moderate" profile
-python igraal-watcher.py --loop 6        # stay running, one scan every 6 hours
+python igraal-watcher.py --test --dry-run
 ```
 
-Run `python igraal-watcher.py --help` for the full list.
+A new 100% offer is announced and pinged once. It is announced again only if it ends and comes back. If Discord refuses the message, the next run retries.
 
 ### Running without config.json (cron, NAS, Docker)
 
-The webhook can come from environment variables instead of `config.json`:
+The settings can come from environment variables. When `IGRAAL_WEBHOOK` is set, `config.json` is ignored:
 
 ```bash
 export IGRAAL_WEBHOOK="https://discord.com/api/webhooks/..."
 export IGRAAL_PING_ID="123456789012345678"   # optional
-export IGRAAL_PING_TYPE="role"               # "role" or "user"
-python igraal-watcher.py
+export IGRAAL_PING_TYPE="role"               # "role" (default) or "user"
+python3 igraal-watcher.py
 ```
 
-Example crontab line (every day at 9:05):
+For cron, keep the three `export` lines in a file that only you can read (`chmod 600 ~/.igraal-env`) rather than in the crontab. Every day at 9:05:
 
 ```cron
-5 9 * * * cd /path/to/igraal-watcher && IGRAAL_WEBHOOK=... python3 igraal-watcher.py >> watcher.log 2>&1
+5 9 * * * . "$HOME/.igraal-env" && python3 /path/to/igraal-watcher/igraal-watcher.py >> "$HOME/igraal-watcher.log" 2>&1
 ```
-
-### Repeat alerts
-
-`seen.json` remembers which 100% offers were already announced. When an offer falls back under the threshold it is removed from that file, so it gets announced again the next time it hits 100%.
 
 ## Configuration
 
-In `igraal-watcher.py`:
+The defaults are in `igraal-watcher.py`. The options above override them for one run:
 
 | Parameter | Description | Recommended values |
 |---|---|---|
@@ -88,7 +92,6 @@ In `igraal-watcher.py`:
 | `MIN_DELAY_BETWEEN_REQUESTS` | Min delay between requests | 0.4 / 0.3 / 0.15 |
 | `THRESHOLD` | Alert threshold (%) | `100` |
 | `TOP_SIZE` | Number of items in Top lists | `10` |
-| `TEST_MODE` | Quick validation on 50 retailers (same as `--test`) | `False` |
 
 ### Performance profiles
 
@@ -100,12 +103,31 @@ In `igraal-watcher.py`:
 
 ## Automating with Windows Task Scheduler
 
+Run the script once in a terminal first, so that `config.json` exists: a scheduled task has no console to answer the questions.
+
 1. Open Task Scheduler → Create Basic Task
 2. Trigger: Daily, pick a time
 3. Action: Start a program
    - Program: `python`
    - Arguments: `C:\path\to\igraal-watcher.py`
-   - Start in: `C:\path\to\`
+   - Start in: `C:\path\to\` (optional: `config.json` and `seen.json` are always read next to the script)
+
+The exit code, shown by Task Scheduler:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Incomplete scan or Discord message refused |
+| `2` | Settings missing or invalid (run `--setup`), or unknown option |
+| `130` | Stopped with Ctrl+C, the normal way to end `--loop` |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The tests replace the network calls: nothing is sent to iGraal or Discord.
 
 ## How it works
 
